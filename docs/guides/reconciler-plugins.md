@@ -160,23 +160,33 @@ worker that receives a fresh grant may write. The worker records the ticket
 receipt and a separate stop ID when it finishes.
 
 After that worker stops, load the original record from the authorized
-workspace. Here the run contains a single pending action.
+workspace. Copy [operation_receipt.py](../../examples/operation_receipt.py)
+next to your recovery script. The wheel excludes the examples directory.
+The optional binding reads from a configured local control plane with
+`hexagon-agent-sdk` 0.3.0.
+
+Use one pending ticket per run. All recovery processes on this host must
+share the same private SQLite lease file. Set `lease_path` to its absolute
+path. Keep the lease separate from the event store.
 
 ```python
-from continuum.plugins import settle_with_reconcilers
-from examples.operation_receipt import hexagon_receipt
+from contextlib import closing
+
+from continuum.concurrency import SQLiteLeaseCoordinator
+from operation_receipt import hexagon_receipt, settle_ticket
 
 probe = hexagon_receipt(**dispatch_record)
-report = settle_with_reconcilers(storage, dispatch_record["run_id"], [probe])
+with closing(SQLiteLeaseCoordinator(lease_path)) as leases:
+    report = settle_ticket(storage, probe, leases)
 ```
 
-The helper uses the local control plane configured for the worker
-(`hexagon-agent-sdk` 0.3.0). It reads the existing job without acquiring a
-grant. A matching applied receipt supplies the original ticket ID. A missing,
-stale or incomplete receipt leaves the action for review. This example
-never reports non-occurrence.
+The remote read happens before the lease. Under the lease the helper
+checks the pending action again, so a late read cannot reopen a ticket
+another worker has settled. A busy lease or failed lookup stops recovery.
+Keep local settlement within the lease lifetime. For a slower or distributed
+store, the host must coordinate writers across the entire settlement.
 
-Settlement visits **every pending action** in the run. Preview with
-`dry_run=True` before adapting this to a batch. Use a single reconciler
-that routes each action to its own saved binding. Registering several
-instances with the same name keeps only the first.
+A matching applied receipt supplies the original ticket ID. A missing,
+stale or incomplete receipt leaves the action for review. The helper never
+reports non-occurrence. It refuses a batch because
+`settle_with_reconcilers` visits every pending action in the run.

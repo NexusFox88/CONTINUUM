@@ -601,7 +601,8 @@ def test_cli_dry_run_with_reconciler(tmp_path: Path, monkeypatch: pytest.MonkeyP
 def test_operation_receipt_recovers_one_write(run_db: tuple[SQLiteStorage, str]) -> None:
     from uuid import uuid4
 
-    from examples.operation_receipt import OperationReceipt
+    from continuum.concurrency import InMemoryLeaseCoordinator
+    from examples.operation_receipt import OperationReceipt, settle_ticket
 
     storage, run_id = run_db
     ledger = ActionLedger(storage, run_id)
@@ -620,12 +621,24 @@ def test_operation_receipt_recovers_one_write(run_db: tuple[SQLiteStorage, str])
     probe = OperationReceipt(
         run_id, action.action_id, action.action_type, "job-1", row["generation"], lambda: row
     )
-    for field in row:
+    for field in ("run_id", "operation_id", "intent_ref", "generation", "state"):
         original = row[field]
-        row[field] = None if field in ("stop_id", "receipt_id") else str(uuid4())
+        row[field] = str(uuid4())
         assert probe.reconcile(action).occurred is None
         row[field] = original
-    report = settle_with_reconcilers(storage, run_id, [probe])
+    for field in ("receipt_id", "stop_id"):
+        original = row[field]
+        for invalid in ("", "malformed", "00000000-0000-0000-0000-000000000000"):
+            row[field] = invalid
+            assert probe.reconcile(action).occurred is None
+        row[field] = original
+    leases = InMemoryLeaseCoordinator()
+    assert leases.acquire(run_id, "another-worker")
+    with pytest.raises(RuntimeError, match="busy"):
+        settle_ticket(storage, probe, leases)
+    assert leases.holder(run_id) == "another-worker"
+    leases.release(run_id, "another-worker")
+    report = settle_ticket(storage, probe, leases)
     assert report.settled == 1
     retry = ledger.claim("create_ticket", {"order": 39})
     assert retry.already_completed
@@ -658,3 +671,29 @@ def test_operation_lookup_cannot_authorize_a_retry(run_db: tuple[SQLiteStorage, 
     assert "private transport detail" not in str(report.as_dict())
     with pytest.raises(UnknownSideEffect):
         ledger.claim("create_ticket", {"order": 39})
+
+
+def test_late_lookup_cannot_reopen_a_completed_ticket(run_db: tuple[SQLiteStorage, str]) -> None:
+    from uuid import uuid4
+
+    from continuum.concurrency import InMemoryLeaseCoordinator
+    from examples.operation_receipt import OperationReceipt, settle_ticket
+
+    storage, run_id = run_db
+    ledger = ActionLedger(storage, run_id)
+    claim = ledger.claim("create_ticket", {"order": 39})
+    action = claim.action
+    leases = InMemoryLeaseCoordinator()
+    receipt = str(uuid4())
+
+    def late() -> None:
+        # The other owner confirms the ticket while the lookup is in flight.
+        ledger.reconcile(claim.key, occurred=True, external_id=receipt)
+        return None
+
+    probe = OperationReceipt(
+        run_id, action.action_id, action.action_type, "job-1", str(uuid4()), late
+    )
+    assert not settle_ticket(storage, probe, leases).escalated
+    assert leases.is_available(run_id)
+    assert ledger.claim("create_ticket", {"order": 39}).action.external_id == receipt

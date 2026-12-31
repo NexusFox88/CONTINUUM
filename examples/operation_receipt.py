@@ -8,11 +8,14 @@ See docs/guides/reconciler-plugins.md for the worker and recovery steps.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
-from uuid import UUID
+from dataclasses import dataclass, replace
+from uuid import UUID, uuid4
 
+from continuum.actions import ActionLedger
+from continuum.concurrency import LeaseCoordinator
 from continuum.models import Action
-from continuum.plugins import Reconciliation
+from continuum.plugins import Reconciliation, SettlementReport, settle_with_reconcilers
+from continuum.storage import Storage
 
 
 def _valid_id(value: object) -> bool:
@@ -37,6 +40,13 @@ class OperationReceipt:
     read: Callable[[], Mapping[str, object] | None]
     name = "operation_receipt"
 
+    def lookup(self) -> Mapping[str, object] | None:
+        try:
+            return self.read()
+        except Exception:
+            # Never copy transport details into the action ledger.
+            raise RuntimeError("Operation lookup failed") from None
+
     def reconcile(self, action: Action) -> Reconciliation:
         if (action.run_id, action.action_id, action.action_type) != (
             self.run_id,
@@ -46,12 +56,7 @@ class OperationReceipt:
             return Reconciliation()
         if not self.job_id or not action.arguments_hash or not _valid_id(self.generation):
             return Reconciliation(note="Incomplete operation binding")
-        try:
-            row = self.read()
-        except Exception:
-            # Keep transport details out of persisted diagnostics. A failed
-            # source must still veto settlement by a second reconciler.
-            raise RuntimeError("Operation lookup failed") from None
+        row = self.lookup()
         if not row or row.get("state") != "applied":
             return Reconciliation(note="No confirmed write")
         if (
@@ -65,6 +70,29 @@ class OperationReceipt:
         if not _valid_id(receipt) or not _valid_id(stop) or receipt == stop:
             return Reconciliation(note="Missing or invalid evidence")
         return Reconciliation(occurred=True, external_id=str(receipt))
+
+
+def settle_ticket(
+    storage: Storage, probe: OperationReceipt, leases: LeaseCoordinator
+) -> SettlementReport:
+    """Read outside the lease, then settle only the original pending action."""
+    row = probe.lookup()
+    owner = str(uuid4())
+    if not leases.acquire(probe.run_id, owner):
+        raise RuntimeError("Run recovery is busy")
+    try:
+        pending = ActionLedger(storage, probe.run_id).pending()
+        if not pending:
+            return SettlementReport()
+        if len(pending) != 1 or (pending[0].action_id, pending[0].action_type) != (
+            probe.action_id,
+            probe.action_type,
+        ):
+            raise ValueError("Expected one matching pending ticket")
+        cached = replace(probe, read=lambda: row)
+        return settle_with_reconcilers(storage, probe.run_id, [cached])
+    finally:
+        leases.release(probe.run_id, owner)
 
 
 def hexagon_receipt(
