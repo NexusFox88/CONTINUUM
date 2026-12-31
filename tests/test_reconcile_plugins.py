@@ -596,3 +596,65 @@ def test_cli_dry_run_with_reconciler(tmp_path: Path, monkeypatch: pytest.MonkeyP
     stored = ledger.get(outcome.key)
     assert stored is not None
     assert stored.status is ActionStatus.STARTED
+
+
+def test_operation_receipt_recovers_one_write(run_db: tuple[SQLiteStorage, str]) -> None:
+    from uuid import uuid4
+
+    from examples.operation_receipt import OperationReceipt
+
+    storage, run_id = run_db
+    ledger = ActionLedger(storage, run_id)
+    claim = ledger.claim("create_ticket", {"order": 39})
+    action = claim.action
+    receipt = str(uuid4())
+    row = {
+        "run_id": "job-1",
+        "operation_id": action.action_id,
+        "intent_ref": action.arguments_hash,
+        "generation": str(uuid4()),
+        "state": "applied",
+        "receipt_id": receipt,
+        "stop_id": str(uuid4()),
+    }
+    probe = OperationReceipt(
+        run_id, action.action_id, action.action_type, "job-1", row["generation"], lambda: row
+    )
+    for field in row:
+        original = row[field]
+        row[field] = None if field in ("stop_id", "receipt_id") else str(uuid4())
+        assert probe.reconcile(action).occurred is None
+        row[field] = original
+    report = settle_with_reconcilers(storage, run_id, [probe])
+    assert report.settled == 1
+    retry = ledger.claim("create_ticket", {"order": 39})
+    assert retry.already_completed
+    assert retry.action.external_id == receipt
+
+
+def test_operation_lookup_cannot_authorize_a_retry(run_db: tuple[SQLiteStorage, str]) -> None:
+    from dataclasses import replace
+    from uuid import uuid4
+
+    from continuum.models import UnknownSideEffect
+    from examples.operation_receipt import OperationReceipt
+
+    storage, run_id = run_db
+    ledger = ActionLedger(storage, run_id)
+    action = ledger.claim("create_ticket", {"order": 39}).action
+
+    def unavailable() -> None:
+        raise TimeoutError("private transport detail")
+
+    probe = OperationReceipt(
+        run_id, action.action_id, action.action_type, "job-1", str(uuid4()), unavailable
+    )
+    assert probe.reconcile(action.model_copy(update={"run_id": "other"})).occurred is None
+    for row in (None, {"state": "active"}, {"state": "not_applied"}):
+        pending = replace(probe, read=lambda row=row: row)
+        assert pending.reconcile(action).occurred is None
+    report = settle_with_reconcilers(storage, run_id, [probe, _Reconciler("other", True)])
+    assert report.settled == 0
+    assert "private transport detail" not in str(report.as_dict())
+    with pytest.raises(UnknownSideEffect):
+        ledger.claim("create_ticket", {"order": 39})

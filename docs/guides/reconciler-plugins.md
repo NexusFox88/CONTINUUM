@@ -140,3 +140,43 @@ class OtelSpanReconciler:
             )
         return Reconciliation(occurred=None, note="span in progress or ambiguous")
 ```
+
+## Recover a ticket after the worker exits
+
+A worker opens a ticket and exits before calling `ledger.complete`. The
+operation endpoint returns HTTP 200 for both an active write and a completed
+one. A status check alone would treat both as success.
+
+[OperationReceipt](../../examples/operation_receipt.py) checks the body
+instead. The example uses a Hexagon operation with a trusted worker that
+records the ticket UUID only after the destination confirms the write.
+The SDK is optional. The tests pass a read function and run offline.
+
+For a fresh ledger claim, use `claim.action.action_id` as the operation ID
+and `claim.action.arguments_hash` as the intent reference. Save the local
+run ID, action ID, action type, remote job ID and a new generation UUID in
+the host's private dispatch record **before** sending the request. Only the
+worker that receives a fresh grant may write. The worker records the ticket
+receipt and a separate stop ID when it finishes.
+
+After that worker stops, load the original record from the authorized
+workspace. Here the run contains a single pending action.
+
+```python
+from continuum.plugins import settle_with_reconcilers
+from examples.operation_receipt import hexagon_receipt
+
+probe = hexagon_receipt(**dispatch_record)
+report = settle_with_reconcilers(storage, dispatch_record["run_id"], [probe])
+```
+
+The helper uses the local control plane configured for the worker
+(`hexagon-agent-sdk` 0.3.0). It reads the existing job without acquiring a
+grant. A matching applied receipt supplies the original ticket ID. A missing,
+stale or incomplete receipt leaves the action for review. This example
+never reports non-occurrence.
+
+Settlement visits **every pending action** in the run. Preview with
+`dry_run=True` before adapting this to a batch. Use a single reconciler
+that routes each action to its own saved binding. Registering several
+instances with the same name keeps only the first.
